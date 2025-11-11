@@ -326,7 +326,7 @@ def snf(*aff, K=20, t=20, alpha=1.0):
     *aff : (N, N) array_like
         Input similarity arrays; all arrays should be square and of equal size.
     K : (0, N) int, optional
-        Hyperparameter normalization factor for scaling. Default: 20
+        KNN neighbor count for S. Default: 20
     t : int, optional
         Number of iterations to perform information swapping. Default: 20
     alpha : (0, 1) float, optional
@@ -529,30 +529,22 @@ def _normalize_like_B0(P, alpha=1.0, eps=1e-12):
 
     Steps:
         Add / enforce self-loops so diagonal is high (stability).
-        Row-normalize so rows sum to 1 (stochastic / random-walk form).
-        Symmetrize by union+max so similarity is roughly undirected.
-        Row-normalize again.
+        Symmetrize 
 
-    This keeps behavior close to the dense version, which (a) forces diagonal
-    dominance and (b) rescales rows after each diffusion step.
+    This keeps behavior close to the dense version, which forces diagonal
+    dominance and symmetrizes
     """
 
     # strong self-loop anchor
     P.setdiag(alpha)
 
-    # make rows sum to 1
-    P = _row_normalize_csr(P, eps=eps)
-
     # symmetrize (union/max of edges in either direction)
-    P = P.maximum(P.T)
-
-    # final renormalization
-    P = _row_normalize_csr(P, eps=eps)
+    P = 0.5 * (P + P.T)
 
     return P
 
 
-def snf_sparse(*aff, K=20, t=20, alpha=1.0):
+def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem = 20):
     r"""
     Performs Similarity Network Fusion on `aff` matrices (sparse version).
 
@@ -564,14 +556,14 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0):
         refer to the same N samples in the same order. Unlike the dense
         version, these can (and should) be sparse K-NN style graphs.
     K : (0, N) int, optional
-        Neighborhood size / sparsification factor. After each fusion
-        update we keep only the top-K strongest edges per row to prevent
-        matrices from becoming dense. Default: 20.
+        KNN neighbor count for S. Default: 20
     t : int, optional
         Number of fusion iterations ("information swapping" steps).
         Default: 20.
     alpha : (0, 1] float, optional
         Diagonal anchoring strength. Default: 1.0.
+    K_mem: (0, N) int, optional
+        KNN neighbor count for memory management of P during intermediate steps.
 
     Returns
     -------
@@ -653,19 +645,24 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0):
         # self-loops so diagonal has strong self-similarity
         A.setdiag(1.0)
 
-        # symmetrize via union-max so similarity is mutual-ish
-        A = A.maximum(A.T)
+        # row-normalize
+        A = _row_normalize_csr(A)
 
-        # sparsify each row to top-K edges
-        A = _find_dominate_set_csr(A, int(K))
+        # symmetrize
+        A = 0.5 * (A + A.T)
+
+        # sparsify each row to top-Kmem edges
+        A = _find_dominate_set_csr(A, int(K_mem))
+
+        # create S_v by pruning to K edges
+        S_v = _find_dominate_set_csr(A, int(K))
 
         # row-normalize to get a stochastic neighbor graph S
-        S_v = _row_normalize_csr(A)
-        # start P_v as S_v and apply diagonal anchoring + symmetry
-        P_v = _normalize_like_B0(S_v, alpha=alpha)
-
+        S_v = _row_normalize_csr(S_v)
+        
+        # append to S and P lists
         S_list.append(S_v)
-        P_list.append(P_v)
+        P_list.append(A)
 
 
 
@@ -694,19 +691,18 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0):
                 P_others = P_list[v].copy()
 
             # prune + normalize others before propagation
-            P_others = _find_dominate_set_csr(P_others, int(K))
-            P_others = _normalize_like_B0(P_others, alpha=alpha)
+            P_others = _find_dominate_set_csr(P_others, int(K_mem))
 
             # SNF update: P_v <- S_v * P_others * S_v^T
             S_v = S_list[v]
 
             # multiply sparse @ sparse; prune, normalize after each step
             tmp = S_v @ P_others
-            tmp = _find_dominate_set_csr(tmp, int(K))
-            tmp = _normalize_like_B0(tmp, alpha=alpha)
+            tmp = _find_dominate_set_csr(tmp, int(K_mem))
 
             P_new = tmp @ S_v.T
-            P_new = _find_dominate_set_csr(P_new, int(K))
+            P_new = _find_dominate_set_csr(P_new, int(K_mem))
+
             P_new = _normalize_like_B0(P_new, alpha=alpha)
 
             new_P_list.append(P_new)
@@ -721,9 +717,13 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0):
     for P_v in P_list:
         Wsum = P_v if Wsum is None else (Wsum + P_v)
 
-    W = (Wsum * (1.0 / m))
-    W = _find_dominate_set_csr(W, int(K))
-    W = _normalize_like_B0(W, alpha=alpha)
+    # aaverage Ws
+    W = Wsum  / m
+    W = _row_normalize_csr(W)
+    # final step (like snf): symmetrize and enforce diag=1
+    W = W+W.T
+    W = W.setdiag(1.0)
+    W = W/2
 
     # `W` is now a sparse, row-stochastic-ish fused similarity network.
     return W
