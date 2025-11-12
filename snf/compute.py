@@ -456,20 +456,6 @@ def _check_SNF_inputs(aff):
     return prep
 
 
-def _row_normalize_csr(M, eps=1e-12):
-    """
-    Row-normalize CSR matrix M so each row sums to 1.
-    Returns D^{-1} M.
-    """
-    row_sums = np.array(M.sum(axis=1)).ravel()
-    # avoid division by zero
-    row_sums[row_sums == 0.0] = eps
-    inv_row = 1.0 / row_sums
-    D_inv = sp.diags(inv_row)
-    return D_inv @ M
-
-
-
 
 def _find_dominate_set_csr(W, K=20):
     """
@@ -488,42 +474,62 @@ def _find_dominate_set_csr(W, K=20):
         Thresholded version of `W`
     """
 
-    indptr = W.indptr
-    indices = W.indices
-    data = W.data
+    # let's not modify W in place
+    Wk = W.copy()
 
-    rows_out = []
-    cols_out = []
-    data_out = []
+    # determine percentile cutoff that will keep only `K` edges for each sample
+    # remove everything below this cutoff
+    
+    # change cutoff vlaue to be per row including 0s
+    cutoff = 100 - (100 * (K / W.shape[0]))
 
-    for i in range(W.shape[0]):
-        start = indptr[i]
-        end = indptr[i + 1]
-        if end <= start:
-            continue
+    # temporarily use full row to mimic the dense version
+    Wk[Wk < np.array([np.percentile(l.toarray(), cutoff, keepdims=True)[0] for l in Wk.tolil()])] = 0
+    # re-sparsify
+    Wk.eliminate_zeros()
 
-        row_vals = data[start:end]
-        row_cols = indices[start:end]
+    # normalize by strength of remaining edges
+    Wk = (Wk / Wk.sum(axis=1)).tocsr()
 
-        if row_vals.shape[0] > K:
-            # argpartition is O(n) and avoids full sort
-            top_idx = np.argpartition(row_vals, -K)[-K:]
-        else:
-            top_idx = np.arange(row_vals.shape[0])
-
-        rows_out.extend([i] * len(top_idx))
-        cols_out.extend(row_cols[top_idx])
-        data_out.extend(row_vals[top_idx])
-
-    M_top = sp.csr_matrix(
-        (np.asarray(data_out), (np.asarray(rows_out), np.asarray(cols_out))),
-        shape=W.shape,
-        dtype=W.dtype,
-    )
-    return M_top
+    return Wk
 
 
-def _normalize_like_B0(P, alpha=1.0, eps=1e-12):
+
+def check_symmetric_csr(array, tol=1e-10):
+    """
+    Check if a CSR sparse matrix is symmetric.
+
+    Parameters
+    ----------
+    array : scipy.sparse.csr_matrix
+        Input sparse matrix to check.
+    tol : float, optional
+        Tolerance for symmetry check. Default is 1e-10.
+
+    Returns
+    -------
+    array_sym : scipy.sparse.csr_matrix
+        Symmetrized version of the input array, i.e. the average of array
+        and array.transpose(). If sparse, then duplicate entries are first
+        summed and zeros are eliminated.
+    """
+
+    diff = array - array.T
+    
+    # check if symmetric within tolerance
+    if (abs(diff)>tol).sum() > 0:
+        # if not symmetric, symmetrize it
+        array = 0.5 * (array + array.T)
+    
+    array.sum_duplicates()
+    array.eliminate_zeros()
+
+
+    return array
+
+
+
+def _B0_normalized_csr(P, alpha=1.0, eps=1e-12):
     r"""
     Sparse version of `_B0_normalized` in dense SNF.
 
@@ -536,15 +542,15 @@ def _normalize_like_B0(P, alpha=1.0, eps=1e-12):
     """
 
     # strong self-loop anchor
-    P.setdiag(alpha)
+    P = P + (alpha * sp.identity(P.shape[0]))
 
-    # symmetrize (union/max of edges in either direction)
-    P = 0.5 * (P + P.T)
+    # symmetrize 
+    P = check_symmetric_csr(P)
 
     return P
 
 
-def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem = 20):
+def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem=None):
     r"""
     Performs Similarity Network Fusion on `aff` matrices (sparse version).
 
@@ -562,8 +568,11 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem = 20):
         Default: 20.
     alpha : (0, 1] float, optional
         Diagonal anchoring strength. Default: 1.0.
-    K_mem: (0, N) int, optional
-        KNN neighbor count for memory management of P during intermediate steps.
+    K_mem : (0, N) int, optional
+        If provided, uses a memory-efficient propagation strategy that
+        prunes to K_mem neighbors at each step. This reduces memory usage
+        at the cost of some accuracy. Default: None (no memory-efficient
+        propagation).
 
     Returns
     -------
@@ -572,160 +581,66 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem = 20):
         in sparse CSR form. Each row is approximately stochastic
         (sums to ~1), and self-loops are enforced.
 
-    Notes
-    -----
-    This function mirrors the logic of the dense `snf()` procedure:
 
-    1. Per-view normalization:
-       We create per-view stochastic matrices :math:`\mathbf{P}^{(v)}`
-       and local KNN masks :math:`\mathbf{S}^{(v)}`. In classic SNF,
-       this is done via `_find_dominate_set` and `_B0_normalized` on
-       dense matrices. Here we approximate that behavior on sparse
-       matrices by:
-         - enforcing self-loops,
-         - row-normalizing,
-         - symmetrizing by union/max,
-         - pruning each row to top-K edges.
-
-    2. Iterative diffusion:
-       For iteration `1..t`, for each view :math:`v` we update
-       :math:`\mathbf{P}^{(v)}` as
-
-       .. math::
-
-          \mathbf{P}^{(v)} \leftarrow
-              \mathbf{S}^{(v)} \;
-              \Bigg( \frac{ \sum_{k \neq v} \mathbf{P}^{(k)} }{m - 1} \Bigg)
-              \; (\mathbf{S}^{(v)})^T
-
-       where :math:`m` is the number of views.
-       After the update we again prune rows to top-K edges and
-       re-normalize with `_normalize_like_B0`.
-
-       This matches the "information swapping" step in SNF:
-       each view is nudged toward consensus with the others.
-
-    3. Fusion output:
-       After convergence / `t` iterations we take the average of all
-       :math:`\mathbf{P}^{(v)}` to get :math:`\mathbf{W}`, prune
-       and normalize one last time, and return that fused graph.
-
-    Crucial difference from dense SNF:
-    ----------------------------------
-    The original SNF keeps full dense N×N matrices. That is
-    :math:`O(N^2)` memory. Here we *force sparsity* throughout:
-    after every multiplication we keep only the top-K edges per
-    row. This changes the exact numbers but preserves the core
-    diffusion idea while staying near :math:`O(N \cdot K)` memory
-    instead of :math:`O(N^2)`.
-
-    This sparse variant is what you want for very large N (hundreds
-    of thousands of samples) where dense SNF would require terabytes
-    of RAM.
-
-    Note that this could affect performance, as some of the pruned edges 
-    could be informative. It's reccommended to tune `K` appropriately.
     """
 
-    # ---------------------------------------------------------------------
-    # Convert inputs to CSR, enforce self-loops, symmetrize, prune, 
-    # and produce initial P and S for each view.
-    # ---------------------------------------------------------------------
+    aff = list(aff)
+    Wk = [0] * len(aff)
 
-    P_list = []
-    S_list = []
+    
+    # get number of modalities informing each subject x subject affinity
+    # TODO: handle missing data
+    n_aff = len(aff)
 
-    # allow dense by converting
-    for A in aff:
-        if not sp.issparse(A):
-            A = sp.csr_matrix(A)
+    for n, A in enumerate(aff):
+        # normalize affinity matrix based on strength of edges
+        A = (A / A.sum(axis=1)).tocsr()
+        aff[n] = check_symmetric_csr(A)
+        # apply KNN threshold to normalized affinity matrix
+        Wk[n] = _find_dominate_set_csr(aff[n], int(K))
 
-        A = A.astype(np.float32, copy=False)
-
-        # self-loops so diagonal has strong self-similarity
-        A.setdiag(1.0)
-
-        # row-normalize
-        A = _row_normalize_csr(A)
-
-        # symmetrize
-        A = 0.5 * (A + A.T)
-
-        # sparsify each row to top-Kmem edges
-        A = _find_dominate_set_csr(A, int(K_mem))
-
-        # create S_v by pruning to K edges
-        S_v = _find_dominate_set_csr(A, int(K))
-
-        # row-normalize to get a stochastic neighbor graph S
-        S_v = _row_normalize_csr(S_v)
-        
-        # append to S and P lists
-        S_list.append(S_v)
-        P_list.append(A)
-
-
-
-    m = len(P_list)
-
-    assert m >= 2, "SNF requires at least two input affinity matrices."
-
-
-    # ---------------------------------------------------------------------
-    # Iterative fusion / information swapping (t iterations)
-    # ---------------------------------------------------------------------
+    # take sum of all normalized (not thresholded) affinity matrices
+    Wsum = None
+    for W in aff:
+        Wsum = W if Wsum is None else (Wsum + W)
     
     for iteration in range(t):
-        # sum over all P_v
-        P_sum = None
-        for P_v in P_list:
-            P_sum = P_v if P_sum is None else (P_sum + P_v)
+        for n, mat in enumerate(aff):
 
-        new_P_list = []
+            # if k_mem is set, use memory-efficient propagation
+            if K_mem is not None:
 
-        for v in range(m):
-            # average of all OTHER views, i.e. (sum_{k != v} P_k) / (m-1)
-            if m > 1:
-                P_others = (P_sum - P_list[v]) * (1.0 / (m - 1))
-            else:
-                P_others = P_list[v].copy()
+                # each multiplication is separate, with pruining in between
+                aff0 = Wk[n] @ (Wsum - mat)
+                aff0 = _find_dominate_set_csr(aff0, int(K_mem))
+                aff0 = aff0 @ Wk[n].T
+                aff0 = _find_dominate_set_csr(aff0, int(K_mem))
 
-            # prune + normalize others before propagation
-            P_others = _find_dominate_set_csr(P_others, int(K_mem))
+                # final division by (len(aff) - 1)
+                aff0 = aff0 / (n_aff - 1)
 
-            # SNF update: P_v <- S_v * P_others * S_v^T
-            S_v = S_list[v]
+            elif K_mem is None:
+                # propagate `Wsum` through affinity matrix (`Wk[n]`)
+                aff0 = Wk[n] @ (Wsum - mat) @ Wk[n].T / (n_aff - 1)
 
-            # multiply sparse @ sparse; prune, normalize after each step
-            tmp = S_v @ P_others
-            tmp = _find_dominate_set_csr(tmp, int(K_mem))
+            # ensure diagonal retains highest similarity
+            aff[n] = _B0_normalized_csr(aff0, alpha=alpha)
 
-            P_new = tmp @ S_v.T
-            P_new = _find_dominate_set_csr(P_new, int(K_mem))
+        # compute updated sum of normalized affinity matrices
+        Wsum = None
+        for W in aff:
+            Wsum = W if Wsum is None else (Wsum + W)
 
-            P_new = _normalize_like_B0(P_new, alpha=alpha)
 
-            new_P_list.append(P_new)
+    # all entries of `aff` should be identical after the fusion procedure
+    # dividing by len(aff) is hypothetically equivalent to selecting one
+    # however, if fusion didn't converge then this is just average of `aff`
+    W = Wsum  / len(aff)
+    
+    # normalize fused matrix and update diagonal similarity
+    W = (W / W.sum(axis=1)).tocsr()
+    W = (W + W.T + sp.identity(W.shape[0])) / 2
 
-        P_list = new_P_list
-
-    # ---------------------------------------------------------------------
-    # Final fused graph = average of all P_v
-    # ---------------------------------------------------------------------
-
-    Wsum = None
-    for P_v in P_list:
-        Wsum = P_v if Wsum is None else (Wsum + P_v)
-
-    # aaverage Ws
-    W = Wsum  / m
-    W = _row_normalize_csr(W)
-    # final step (like snf): symmetrize and enforce diag=1
-    W = W+W.T
-    W = W.setdiag(1.0)
-    W = W/2
-
-    # `W` is now a sparse, row-stochastic-ish fused similarity network.
     return W
 
 
