@@ -9,6 +9,7 @@ from scipy.spatial.distance import cdist
 from scipy import sparse, stats
 from sklearn.utils.validation import (check_array, check_symmetric,
                                       check_consistent_length)
+import scipy.sparse as sp
 
 
 def _flatten(messy):
@@ -325,7 +326,7 @@ def snf(*aff, K=20, t=20, alpha=1.0):
     *aff : (N, N) array_like
         Input similarity arrays; all arrays should be square and of equal size.
     K : (0, N) int, optional
-        Hyperparameter normalization factor for scaling. Default: 20
+        KNN neighbor count for S. Default: 20
     t : int, optional
         Number of iterations to perform information swapping. Default: 20
     alpha : (0, 1) float, optional
@@ -453,6 +454,201 @@ def _check_SNF_inputs(aff):
         pass
 
     return prep
+
+
+
+def _find_dominate_set_csr(W, K=20):
+    """
+    Retains `K` strongest edges for each sample in `W`, modified for a csr matrix
+
+    Parameters
+    ----------
+    W : (N, N) CSR_matrix
+        Input data
+    K : (0, N) int, optional
+        Number of neighbors to retain. Default: 20
+
+    Returns
+    -------
+    Wk : (N, N) np.ndarray
+        Thresholded version of `W`
+    """
+
+    # let's not modify W in place
+    Wk = W.copy()
+
+    # determine percentile cutoff that will keep only `K` edges for each sample
+    # remove everything below this cutoff
+    
+    # change cutoff vlaue to be per row including 0s
+    cutoff = 100 - (100 * (K / W.shape[0]))
+
+    # temporarily use full row to mimic the dense version
+    Wk[Wk < np.array([np.percentile(l.toarray(), cutoff, keepdims=True)[0] for l in Wk.tolil()])] = 0
+    # re-sparsify
+    Wk.eliminate_zeros()
+
+    # normalize by strength of remaining edges
+    Wk = (Wk / Wk.sum(axis=1)).tocsr()
+
+    return Wk
+
+
+
+def check_symmetric_csr(array, tol=1e-10):
+    """
+    Check if a CSR sparse matrix is symmetric.
+
+    Parameters
+    ----------
+    array : scipy.sparse.csr_matrix
+        Input sparse matrix to check.
+    tol : float, optional
+        Tolerance for symmetry check. Default is 1e-10.
+
+    Returns
+    -------
+    array_sym : scipy.sparse.csr_matrix
+        Symmetrized version of the input array, i.e. the average of array
+        and array.transpose(). If sparse, then duplicate entries are first
+        summed and zeros are eliminated.
+    """
+
+    diff = array - array.T
+    
+    # check if symmetric within tolerance
+    if (abs(diff)>tol).sum() > 0:
+        # if not symmetric, symmetrize it
+        array = 0.5 * (array + array.T)
+    
+    array.sum_duplicates()
+    array.eliminate_zeros()
+
+
+    return array
+
+
+
+def _B0_normalized_csr(P, alpha=1.0, eps=1e-12):
+    r"""
+    Sparse version of `_B0_normalized` in dense SNF.
+
+    Steps:
+        Add / enforce self-loops so diagonal is high (stability).
+        Symmetrize 
+
+    This keeps behavior close to the dense version, which forces diagonal
+    dominance and symmetrizes
+    """
+
+    # strong self-loop anchor
+    P = P + (alpha * sp.identity(P.shape[0]))
+
+    # symmetrize 
+    P = check_symmetric_csr(P)
+
+    return P
+
+
+def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem=None):
+    r"""
+    Performs Similarity Network Fusion on `aff` matrices (sparse version).
+
+    Parameters
+    ----------
+    *aff : (N, N) sparse array_like
+        Input similarity graphs, one per data modality / view.
+        Each should be a scipy.sparse CSR (or convertible to CSR). All must
+        refer to the same N samples in the same order. Unlike the dense
+        version, these can (and should) be sparse K-NN style graphs.
+    K : (0, N) int, optional
+        KNN neighbor count for S. Default: 20
+    t : int, optional
+        Number of fusion iterations ("information swapping" steps).
+        Default: 20.
+    alpha : (0, 1] float, optional
+        Diagonal anchoring strength. Default: 1.0.
+    K_mem : (0, N) int, optional
+        If provided, uses a memory-efficient propagation strategy that
+        prunes to K_mem neighbors at each step. This reduces memory usage
+        at the cost of some accuracy. Default: None (no memory-efficient
+        propagation).
+
+    Returns
+    -------
+    W : (N, N) scipy.sparse.csr_matrix
+        Fused similarity / transition network of the input views,
+        in sparse CSR form. Each row is approximately stochastic
+        (sums to ~1), and self-loops are enforced.
+
+
+    """
+    aff = list(aff)
+    Wk = [0] * len(aff)
+
+    
+    # get number of modalities informing each subject x subject affinity
+    # TODO: handle missing data
+    n_aff = len(aff)
+
+    for n, A in enumerate(aff):
+        # normalize affinity matrix based on strength of edges
+        row_sums = A.sum(axis=1)
+        # adjust so that if sum of row is 0 we get no scaling, rather than 0 division
+        row_sums[row_sums == 0] = 1
+        A = (A / row_sums).tocsr()
+        aff[n] = check_symmetric_csr(A)
+        # apply KNN threshold to normalized affinity matrix
+        Wk[n] = _find_dominate_set_csr(aff[n], int(K))
+
+    # take sum of all normalized (not thresholded) affinity matrices
+    Wsum = None
+    for W in aff:
+        Wsum = W if Wsum is None else (Wsum + W)
+    
+    for iteration in range(t):
+        for n, mat in enumerate(aff):
+
+            # if k_mem is set, use memory-efficient propagation
+            if K_mem is not None:
+
+                # each multiplication is separate, with pruining in between
+                aff0 = Wk[n] @ (Wsum - mat)
+                aff0 = _find_dominate_set_csr(aff0, int(K_mem))
+                aff0 = aff0 @ Wk[n].T
+                aff0 = _find_dominate_set_csr(aff0, int(K_mem))
+
+                # final division by (len(aff) - 1)
+                aff0 = aff0 / (n_aff - 1)
+
+            elif K_mem is None:
+                # propagate `Wsum` through affinity matrix (`Wk[n]`)
+                aff0 = Wk[n] @ (Wsum - mat) @ Wk[n].T / (n_aff - 1)
+
+            # ensure diagonal retains highest similarity
+            aff[n] = _B0_normalized_csr(aff0, alpha=alpha)
+
+        # compute updated sum of normalized affinity matrices
+        Wsum = None
+        for W in aff:
+            Wsum = W if Wsum is None else (Wsum + W)
+
+
+    # all entries of `aff` should be identical after the fusion procedure
+    # dividing by len(aff) is hypothetically equivalent to selecting one
+    # however, if fusion didn't converge then this is just average of `aff`
+    W = Wsum  / len(aff)
+    
+    # normalize fused matrix and update diagonal similarity
+    row_sums = W.sum(axis=1)
+    # adjust so that if sum of row is 0 we get no scaling, rather than 0 division
+    row_sums[row_sums == 0] = 1
+    W = (W / row_sums).tocsr()
+    W = (W + W.T + sp.identity(W.shape[0])) / 2
+
+    return W
+
+
 
 
 def _label_prop(W, Y, *, t=1000):

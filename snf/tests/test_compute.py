@@ -69,6 +69,12 @@ def test_snf(affinity):
     # both individual arrays and list should work as input
     assert np.allclose(out, compute.snf(affinity))
 
+    
+def test_snf_sparse(affinity):
+    out = compute.snf_sparse(*affinity)
+    # output shape should be the same as input shape
+    assert out.shape == affinity[0].shape == affinity[1].shape
+
 
 def test_get_n_clusters(affinity):
     fused = compute.snf(*affinity)
