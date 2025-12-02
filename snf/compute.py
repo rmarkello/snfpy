@@ -583,7 +583,6 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem=None):
 
 
     """
-
     aff = list(aff)
     Wk = [0] * len(aff)
 
@@ -594,7 +593,10 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem=None):
 
     for n, A in enumerate(aff):
         # normalize affinity matrix based on strength of edges
-        A = (A / A.sum(axis=1)).tocsr()
+        row_sums = A.sum(axis=1)
+        # adjust so that if sum of row is 0 we get no scaling, rather than 0 division
+        row_sums[row_sums == 0] = 1
+        A = (A / row_sums).tocsr()
         aff[n] = check_symmetric_csr(A)
         # apply KNN threshold to normalized affinity matrix
         Wk[n] = _find_dominate_set_csr(aff[n], int(K))
@@ -638,7 +640,10 @@ def snf_sparse(*aff, K=20, t=20, alpha=1.0, K_mem=None):
     W = Wsum  / len(aff)
     
     # normalize fused matrix and update diagonal similarity
-    W = (W / W.sum(axis=1)).tocsr()
+    row_sums = W.sum(axis=1)
+    # adjust so that if sum of row is 0 we get no scaling, rather than 0 division
+    row_sums[row_sums == 0] = 1
+    W = (W / row_sums).tocsr()
     W = (W + W.T + sp.identity(W.shape[0])) / 2
 
     return W
